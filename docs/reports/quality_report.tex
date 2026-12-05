@@ -1,0 +1,293 @@
+\documentclass[11pt]{article}
+\usepackage{kept-report}
+\title{Data quality report}
+\subtitle{What the Maple Bank release really looked like, what we fixed, and what we refused to guess}
+\reportnumber{Deliverable 4}
+\runninghead{Data quality report}
+\date{4 October 2026}
+
+\begin{document}
+\makereporttitle
+
+\statrow{\stat{68.2M}{records in 31 tables}\stat{1,052,300}{people, from 3.84M source keys}\stat{99.3\%}{match precision, 300 links checked by hand}\stat{PASS}{contract gate, all 8 rules}}
+
+\takeaway{\textbf{The short version.} The release is messy on purpose, and most of the mess is about \emph{identity}: five
+systems, five customer keys, dates you can't read reliably, phones you can't use. We built the golden record by
+linking what we can prove first, matching the rest probabilistically, and leaving anything ambiguous empty instead of
+guessing. A person checked 300 random links and found 2 wrong. The contract gate passes on every rule, so the record
+is safe to publish downstream.}
+
+\section{How we checked}
+
+Every check in this report is a query over the release or the warehouse built from it; nothing is estimated or typed
+in by hand. The pipeline has four stages, and each one has its own checks.
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.32cm,
+  st/.style={draw=#1!55, fill=white, rounded corners=3pt, align=center, font=\sffamily\footnotesize, text width=2.05cm, minimum height=1.05cm, line width=0.7pt},
+  ar/.style={-{Stealth[length=2mm]}, draw=muted, line width=0.8pt}]
+\node[st=muted] (r) {\textbf{Raw release}\\ 31 tables};
+\node[st=kblue, right=of r] (b) {\textbf{Bronze}\\ raw text};
+\node[st=kblue, right=of b] (s) {\textbf{Silver}\\ tested rules};
+\node[st=kblue, right=of s] (m) {\textbf{Match}\\ keys → people};
+\node[st=kblue, right=of m] (g) {\textbf{Gold C360}\\ 1.05M people};
+\node[st=kept, right=of g, line width=1.1pt] (q) {\textbf{Gate}\\ blocks publish};
+\foreach \a/\b in {r/b, b/s, s/m, m/g, g/q} \draw[ar] (\a) -- (\b);
+\node[font=\sffamily\scriptsize\color{muted}, below=0.12cm of b] {as delivered};
+\node[font=\sffamily\scriptsize\color{muted}, below=0.12cm of s] {never guess};
+\node[font=\sffamily\scriptsize\color{muted}, below=0.12cm of m] {human if unsure};
+\node[font=\sffamily\scriptsize\color{muted}, below=0.12cm of q] {Q1–Q5};
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Land raw, clean after.} Bronze keeps every file exactly as delivered, every column as text. The release
+README warns that \code{NA} is a real outcome code and that some IDs carry leading zeros; both survive (all 228,124
+\code{NA} contact outcomes are intact).
+\item \textbf{Small, tested cleaning rules} for names, dates, phones, postal codes, provinces, snapshots and the renamed
+column. A value a rule can't read is \emph{never guessed}: it's left empty and written to a quarantine table with the reason.
+\item \textbf{Four layers of checks:} dbt tests on every model (types are enforced on gold), Soda checks generated from
+the data contract, the contract gate that blocks publishing, and a person for what code can't decide.
+\end{itemize}
+
+\section{The release at a glance}
+
+\fig[0.78\linewidth]{q_rows.png}{Records per table (log scale). Five tables hold three quarters of the rows.}
+
+\textbf{What the chart says.} The data is dominated by history: loan instalments, monthly account snapshots,
+transactions and card statements together hold 47.3M of the 68.2M records. The tables that matter most for
+\emph{identity} are small by comparison (customers, cards, loans, deposits, cases: under 4M rows together), which is why
+matching could run on one machine. One detail already hints at the identity problem: \code{customers} has
+\textbf{1,020,000 records for 1,000,000 people}.
+
+\fig[0.92\linewidth]{q_nulls.png}{Average share of missing values per column, the twelve emptiest tables.}
+
+\textbf{What the chart says.} High numbers here are mostly \emph{by design}, not defects. \code{contact\_history} is
+52\% empty because its 128 columns describe many different event types, and each row only fills the ones for its
+event. A charge-off date only exists for charged-off accounts; a reversal ID only for reversed transactions. So the
+missing-value profile tells us the shape of the data. The actual problems are in the next section.
+
+\section{The issues, and what we did about each}
+
+\fig[0.95\linewidth]{q_issues.png}{The issues that touch the largest share of their table.}
+
+\textbf{What the chart says.} The three biggest bars aren't errors in the usual sense; they're traps for a naive pipeline:
+
+\begin{itemize}
+\item \textbf{64.7\% of autopay / PAD accounts are at other banks.} Matching on them would link strangers who happen to
+pay from the same external account number. We never use them to link.
+\item \textbf{58.3\% of card phone numbers are masked} (\code{519555xxx42}). Phone is useless as a card match key, so
+Splink leans on name, date of birth and postal code for cards.
+\item \textbf{34.9\% of customers carry the National Do Not Call flag.} It covers telemarketing, not collections. Treating
+it as a contact block would wrongly silence a third of lawful servicing contact.
+\end{itemize}
+
+The remaining issues, grouped by what they put at risk:
+
+\begin{table}[htbp]\small\centering
+\begin{tabularx}{\linewidth}{@{}p{4.3cm}Rp{0.1cm}L@{}}
+\toprule
+\textbf{Issue} & \textbf{Records} & & \textbf{How we handle it} \\
+\midrule
+\multicolumn{4}{@{}l}{\headfont\footnotesize\bfseries\color{kept}IDENTITY: could merge the wrong people} \\
+DOB keyed as DD/MM or MM/DD, can't tell which & 128,980 (12.7\%) & & Never guessed: reading all day-first misreads 16\%. Left empty; other fields carry the match. \\
+Two CRM records for one person & 20,434 (2.0\%) & & Linked by national ID, CRM's own duplicate pointer, or Splink. \\
+Loan names in two orders (First Last / Last First) & 82,028 (20.3\%) & & The token CRM uses more often as a surname is taken as the surname. \\
+CRM phones cut to 9 digits & 4,936 (0.5\%) & & Not a valid number: left empty, quarantined. \\
+\midrule
+\multicolumn{4}{@{}l}{\headfont\footnotesize\bfseries\color{kept}PARSING: values that silently disappear} \\
+\code{month\_end\_date} in three formats & 1,255,152 (10.0\%) & & A plain date cast drops them; silver reads all three. \\
+Province as Ont., B.C., PQ, Quebec\ldots & 10,689 (1.1\%) & & Mapped to the two-letter code before gold. \\
+A ratio too large for its declared type & 13,969 (2.9\%) & & Silver uses a wider decimal; the values look like a unit problem and aren't used. \\
+Notes with lost characters (U+FFFD) & 4,636 (0.6\%) & & Unrecoverable; the extractor reads the surrounding words. \\
+\midrule
+\multicolumn{4}{@{}l}{\headfont\footnotesize\bfseries\color{kept}STRUCTURE: schema and grain} \\
+\code{channel} renamed \code{channel\_v2} on 26 Sep & 31,428 (1.2\%) & & Coalesced back into one column. \\
+Deleted CRM records still in the extract & 2,115 (0.2\%) & & Left out of silver; listed in quarantine. \\
+Buckets finer than the contract's top bucket & 14,409 (3.9\%) & & Silver keeps the label; gold derives the bucket from days past due. \\
+Card cycles far from days past due & 673 (1.4\%) & & Gold and features use days past due, never cycles. \\
+Duplicate primary keys & 0 & & Checked on every load; none found. \\
+\midrule
+\multicolumn{4}{@{}l}{\headfont\footnotesize\bfseries\color{kept}COVERAGE: data that only exists for some customers} \\
+Transactions: a sample of customers, 13 months & 106,914 (13.7\%) & & Features from them are empty, never 0, outside the sample. \\
+Keys nothing could link (singletons or held apart) & 64,092 (6.1\%) & & Each keeps its own golden ID with status \code{unlinked}. \\
+\bottomrule
+\end{tabularx}
+\caption{Issues by the risk they carry. Percentages are of the affected table.}
+\end{table}
+
+\paragraph{Schema drift} \code{kept map} compares the columns every raw table arrives with to the data dictionary. It
+flags the two \code{deposit\_accounts} overdraft columns (described in the release README but missing from the
+dictionary sheet) and the transcript turn fields, which live in the JSON files rather than the CSV index.
+
+\section{Do the tables actually join?}
+
+\fig[0.92\linewidth]{q_links.png}{Share of child rows whose key finds no parent row. Red: worth a look.}
+
+\textbf{What the chart says.} Notes, transcripts, promises and agent references join perfectly. Two joins deserve a closer
+look:
+
+\begin{itemize}
+\item \textbf{Case → CRM record: 10,365 cases (2.82\%) point at a CRM ID that isn't in \code{customers}.} This was the
+one real surprise. Those cases aren't lost: their card, loan and deposit keys, plus Splink, still put them on a person,
+and the gate checks that every \emph{open} case resolves to a golden ID.
+\item \textbf{Contact → case: 26,864 orphans, exactly 1.00\%,} right at the tolerance of the release's own example
+contract. They're kept and counted but join to nothing.
+\end{itemize}
+
+The autopay and PAD bars are tall on purpose: most of those accounts are at other banks (§3).
+
+\section{Identity resolution}
+
+This is the step that can actually hurt a customer: a wrong merge means calling someone about a stranger's debt. So it
+gets the most checks.
+
+\subsection{How keys become people}
+
+Two passes. First, \textbf{exact rules} link keys we can prove: the case's copy of the CRM ID, autopay/PAD to our own
+deposit account, the same national-ID hash, CRM's own duplicate pointer, and the core-banking customer number (CIF)
+shared by deposits and the bureau file. Then \textbf{Splink} (Fellegi–Sunter matching on name, date of birth, phone and
+postal code) scores what's left. A score of 0.95 or more links automatically, 0.80–0.95 goes to a data steward, and
+anything lower stays apart. A cluster with two national IDs or more than 12 keys is never merged automatically.
+
+\fig[0.92\linewidth]{q_rules.png}{Source keys by the rule that linked them (log scale).}
+
+\textbf{What the chart says.} Splink does most of the work (2.04M keys, 53\%), but the exact rules carry the backbone:
+the CIF rule alone links 892K keys, and it wasn't in our original design; we found it in the release README and checked
+that name, DOB and postal code agree on 99.7–100\% of those pairs. The national ID, the field you'd expect to be the
+strongest, links only 33.8K keys, because most records don't carry one.
+
+\fig[0.85\linewidth]{q_sizes.png}{How many source keys one person has (log scale).}
+
+\textbf{What the chart says.} The typical person has \textbf{three to five keys} (921K of 1.05M people), which matches a
+CRM record plus one or two products plus a case. 64,092 keys stay single. The tail stops at 12 keys by design; seven
+larger clusters were held for review rather than merged.
+
+\paragraph{Splink is decisive} Every key Splink auto-linked scored 0.98 or higher, and only 251 pairs fell into the
+0.80–0.95 band that goes to a steward. The model rarely sits on the fence, which makes the human review sample (next)
+the main check on whether it's \emph{right}, not just confident.
+
+\subsection{The human check}
+
+The organisers gave no ground-truth IDs, so a person reviewed 300 randomly sampled predicted links, sorted into tiers by
+how many identifiers agree (276 clear, 14 check, 10 look closely).
+
+\fig[0.85\linewidth]{q_review.png}{300 reviewed links by the pass that made them. Red marks a wrong link.}
+
+\begin{table}[htbp]\small\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Pass} & \textbf{Reviewed} & \textbf{Correct} & \textbf{Precision} \\
+\midrule
+Exact rules & 140 & 140 & 100.0\% \\
+Splink & 160 & 158 & 98.8\% \\
+\textbf{All} & \textbf{300} & \textbf{298} & \textbf{99.3\%} (target 98\%) \\
+\bottomrule
+\end{tabular}
+\caption{Match precision by pass.}
+\end{table}
+
+\insight{Why the two errors matter}{Both wrong links (MP-238, MP-239) are Splink pairs where everything matched
+\emph{except the surname}, and both scored the maximum, 1.0. No threshold would have caught them. That's the argument
+for keeping a reviewed sample in every release, and for the rule that a cluster holding two national IDs is never merged.}
+
+\paragraph{Recall, by injection} Precision says the links we make are right; recall says we make the links we should.
+The CRM's own duplicate pointer can't measure it (the matcher uses it as an exact rule), so we planted 200 copies of real
+customers with no national ID and no pointer, each damaged one way (exact copy, surname typo, no phone, new postal code,
+first initial only), and re-ran the matcher. \textbf{198 of 200 (99\%) merged with their original}; the 2 misses stayed a
+person of their own (no wrong merges), and 2 of 50,036 other clusters shifted. Details: \path{docs/reports/identity_recall.md}.
+
+\subsection{What the golden record holds}
+
+\begin{table}[htbp]\small\centering
+\begin{tabular}{@{}lr@{}}
+\toprule
+People in \code{gold.c360\_customer} & 1,052,300 \\
+\quad of which single keys nothing could link (\code{unlinked}) & 64,092 \\
+\code{do\_not\_contact} set (any linked record said so) & 37,042 \\
+\code{collections\_hold} set (insolvency, bankruptcy or deceased) & 23,593 \\
+Hardship confirmed / possible & 32,306 / 28,061 \\
+Golden IDs merged or split since the previous run & 0 / 0 \\
+\bottomrule
+\end{tabular}
+\caption{The published golden record.}
+\end{table}
+
+Contact flags take the \emph{most restrictive} value across every linked record: if any one of a person's records says
+``do not call'', the person isn't called.
+
+\section{The contract and the gate}
+
+The golden record is a data product with a contract (\code{contracts/c360\_customer.odcs.yaml}). We started from the
+release's example contract, DC-COLL-001, and extended it to the Open Data Contract Standard:
+
+\begin{table}[htbp]\small\centering
+\begin{tabularx}{\linewidth}{@{}lL@{}}
+\toprule
+\textbf{DC-COLL-001 asks for} & \textbf{Where it lives in our contract} \\
+\midrule
+Owner & \code{team}: business owner, technical owner, data steward \\
+Refresh & \code{slaProperties}: daily, published by 06:00 ET; consent and holds within 15 minutes \\
+Quality rules & \code{quality}: Q1–Q5 with warn and block thresholds \\
+Allowed uses & \code{description.usage}: servicing, the NBA with human release, the Ask, hardship identification \\
+Not allowed & \code{description.limitations}: marketing, credit or pricing, protected attributes, bulk export \\
+\bottomrule
+\end{tabularx}
+\caption{The organisers' example contract, mapped to ours.}
+\end{table}
+
+\begin{table}[htbp]\small\centering
+\begin{tabularx}{\linewidth}{@{}lL r@{}}
+\toprule
+\textbf{Rule} & \textbf{What it checks (result)} & \textbf{Status} \\
+\midrule
+Q1 unique IDs & 1,052,300 golden IDs, unique; every active source key maps to exactly one & \textbf{\color{kgreen}PASS} \\
+Q2 linkage & 98.66\% of account keys linked (≥ 98\%); every open case resolves & \textbf{\color{kgreen}PASS} \\
+Q3 match safety & every auto link ≥ 0.95; no cluster holds two national IDs & \textbf{\color{kgreen}PASS} \\
+Q3 review precision & 99.3\% on 300 reviewed links (≥ 98\%) & \textbf{\color{kgreen}PASS} \\
+Q4 contact safety & 0 people with a source cease or hold flag missing from gold & \textbf{\color{kgreen}PASS} \\
+Q5 freshness & published within 26 hours of the extract & \textbf{\color{kgreen}PASS} \\
+Q5 row count & within 10\% of the previous load (+0.0\%) & \textbf{\color{kgreen}PASS} \\
+Hardship from text & 785,594 extractions loaded; 11,464 people rest on them & \textbf{\color{kgreen}PASS} \\
+\bottomrule
+\end{tabularx}
+\caption{The gate on the published record. Any block-level failure stops publishing.}
+\end{table}
+
+\section{Beyond the golden record}
+
+\begin{itemize}
+\item \textbf{Text.} All 760,594 notes and 25,000 transcripts are redacted (English and French spaCy, Canadian SIN and
+postal codes, mangled cards and dates of birth) before any model reads them. A full scan afterwards finds \textbf{0}
+leftover identifiers, and the LLM gateway refuses anything that isn't redacted.
+\item \textbf{Labels: public only.} Text models are tuned and tested only on the release's 500 public labels per source,
+30\% held out. The remaining labels belong to the organisers.
+\item \textbf{Features.} Training and live values agree on all 56,000 compared cells. The drift report covers how
+tonight's features compare with training.
+\end{itemize}
+
+\section{What we can't measure}
+
+\begin{itemize}
+\item \textbf{True match accuracy.} There's no ground truth. The human review and the exact-rule cross-check (Splink
+re-finds 99.9\% of the links the exact rules prove) are the evidence.
+\item \textbf{Monthly roll rates.} The account snapshot only has quarter-ends (Dec 2023 to Jun 2026), so roll rates are
+quarterly.
+\item \textbf{Generated fields.} The release README says some fields were set from generation rules; we take them as given.
+\end{itemize}
+
+\section{If we owned the source systems}
+
+\begin{enumerate}
+\item Carry one customer ID, or at least the CIF, in CRM: 892K of our links depend on a number only deposits and the
+bureau hold.
+\item Force one date-of-birth format at entry: 12.7\% of CRM dates of birth are ambiguous today.
+\item Stop masking card phone numbers in the extract.
+\item Publish schema changes (\code{channel\_v2}, the overdraft columns) in the dictionary before they ship.
+\item Keep a 300-link human review per release: it caught the only two bad links.
+\end{enumerate}
+
+\reproduce{\path{scripts/quality_report_full.py} queries the release, the warehouse and the identity crosswalk,
+and caches everything in \path{data/exports/reports/quality_data.json}.}{\code{uv run python scripts/reportlib.py quality\_report}}
+
+\end{document}

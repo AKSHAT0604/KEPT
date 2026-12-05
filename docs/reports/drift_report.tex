@@ -1,0 +1,166 @@
+\documentclass[11pt]{article}
+\usepackage{kept-report}
+\title{Drift report}
+\subtitle{Has tonight's book moved away from what the model learned on?}
+\reportnumber{Governance · model monitoring}
+\runninghead{Drift}
+\date{9 October 2026}
+
+\begin{document}
+\makereporttitle
+
+\statrow{\stat{8 · 5 · 13}{drift · watch · stable, of 26 features}\stat{690K}{training rows (Sep 2025 – Sep 2026)}\stat{96K}{cases scored tonight}\stat{0\% → 22\%}{training rows with payroll delay and pay change}}
+
+\takeaway{\textbf{The short version.} Eight features cross the drift line; none of them is a reason to stop scoring.
+\begin{itemize}[leftmargin=1.2em, topsep=2pt]
+\item \textbf{Fixed since the last report:} payroll delay and pay change were blank in every training row. They now come
+from the dated monthly salary feed, with one definition for training and live, and are filled about equally in both (PSI
+0.02 and 0.01). We retrained with them, and the champion/challenger gate kept the current model: pay shocks don't add uplift
+signal beyond noise on this data. The payday effect lives in the promise's due date (evidence report §2), not in who to contact.
+\item \textbf{The loud but mostly mechanical ones:} cohort rates (PSI 5.5 and 4.0) and the delinquency features. Tonight is one
+snapshot of the open book, while training is a year of decision points. Within each cohort the kept rate is only 1–3 points below
+where training ended.
+\item \textbf{A silent one:} \code{promise\_intent} is a model input that is blank in both training and live. Its PSI of 0
+means ``nothing to compare'', not ``stable''. It leaves the inputs at the next promoted retrain.
+\item \textbf{An artefact of the date:} \code{contacts\_last\_7d} (4.45) is zero for every case tonight, because the
+release's contact history ends on 28 September and tonight is 9 October. Not a model input; in production the feed is daily.
+\end{itemize}}
+
+\section{How to read PSI}
+
+PSI (population stability index) compares two distributions bin by bin:
+$\sum (\text{live\%} - \text{train\%}) \times \ln(\text{live\%} / \text{train\%})$. Numbers are cut at the training deciles,
+categories by value, and \textbf{missing values get their own bin}, so a feature that suddenly fills in or goes blank shows up
+too. We use the usual bank bands: \textbf{below 0.10 stable}, \textbf{0.10–0.25 watch}, \textbf{0.25 or more drift}
+(investigate, then decide on a retrain).
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.45cm, every node/.style={font=\small\sffamily, align=center},
+  box/.style={draw=rule, fill=soft, rounded corners=3pt, inner sep=6pt, text width=3.1cm},
+  hot/.style={box, fill=kept!7, draw=kept!40},
+  go/.style={-{Stealth[length=2mm]}, draw=muted, line width=0.7pt}]
+\node[box] (t) {\textbf{features\_train}\\690,062 rows, one per past decision, point in time};
+\node[box, below=0.3cm of t] (l) {\textbf{features (tonight)}\\96,000 open cases, as of 9 Oct 06:00};
+\node[hot, anchor=west] (p) at ($(t.east)!0.5!(l.east)+(0.9,0)$) {\textbf{PSI per feature}\\deciles of training; blanks get a bin};
+\node[box, right=of p] (s) {\textbf{stable / watch / drift}\\0.10 and 0.25 bands};
+\draw[go] (t.east) -- (p); \draw[go] (l.east) -- (p); \draw[go] (p) -- (s);
+\end{tikzpicture}
+\end{center}
+
+\section{Which features moved}
+
+\fig[0.92\linewidth]{d_psi.png}{PSI of every registered feature, training vs tonight. Red is drift, orange is watch, blue is stable.}
+
+\textbf{What the chart says.} The red bars fall into three groups, each with a different story.
+
+\paragraph{Cohort rates: loud, mostly mechanical} \code{cohort\_kept\_rate} (5.46) and
+\code{cohort\_recovery\_rate} (4.00) top the chart. Each is a cumulative rate per product × entry bucket, recomputed at every
+point in time. In training that gives 3,229 distinct values drifting slowly through the year. Tonight there is one as-of date,
+so there are only 6 values, one per cohort, and each lands in one or two training deciles. PSI punishes that heavily. The real
+movement is small:
+
+\begin{table}[H]\small\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Cohort (entry 1–30 days)} & \textbf{Last training value} & \textbf{Tonight} & \textbf{Training rows} & \textbf{Cases tonight} \\
+\midrule
+Card & 0.587 & 0.569 & 311,758 & 38,320 \\
+Personal loan & 0.478 & 0.450 & 143,749 & 23,960 \\
+Auto loan & 0.483 & 0.453 & 88,291 & 15,340 \\
+Line of credit & 0.524 & 0.497 & 66,003 & 10,540 \\
+Overdraft & 0.604 & 0.587 & 62,472 & 6,860 \\
+Mortgage & 0.646 & 0.640 & 17,789 & 980 \\
+\bottomrule
+\end{tabular}
+\caption{Promise-kept rate per cohort: the last value the model trained on vs tonight's.}
+\end{table}
+
+The direction is consistent, though. Across the training year the median rate slid from 0.64 (Q3 2025 to Q2 2026) to 0.59 (Q3 2026),
+and every cohort is a little lower again tonight. Promises are being kept slightly less often than a year ago. That's
+worth watching, but it's not a reason to stop scoring.
+
+\paragraph{Payroll features: fixed} \code{payroll\_delay\_days} and \code{pay\_change\_vs\_3m\_avg} used to come from the
+deposit snapshot, which is dated after every training decision, so training left them blank. They now come from the dated
+monthly salary feed (\code{salary\_credit\_history}, employer pay only), read as of the earlier of the as-of date and the feed's
+last complete month (\path{dbt/models/features/account_features.sql}). The same definition runs for training and live, so
+they're filled about equally (22\% and 24\%) and stable. Retrained with them, the challenger lost to the champion beyond noise,
+so the gate kept the champion. \code{estimated\_monthly\_spare\_cash} still needs the snapshot's spend fields: live only.
+
+\paragraph{Delinquency features: a different slice, as expected} \code{max\_dpd} (0.53), \code{balance\_at\_risk} (0.39) and
+\code{days\_in\_bucket} (0.47) moved because tonight is the open book, not a stream of decisions. The median open case is 52 days
+past due, against 29 at a training decision, and has \$437 at risk against \$135. \code{contacts\_last\_7d} (4.45) is an
+artefact of the date: the release's contacts end on 28 September, so no case has one in the 7 days before 9 October.
+
+\section{What went blank, or filled in}
+
+\fig[0.92\linewidth]{d_missing.png}{Share of rows with no value: training (blue) vs tonight (green).}
+
+\textbf{What the chart says.} Most lines run right to left: features are \emph{more} complete tonight than in training. Payroll
+delay and pay change are now blank about as often in training (77–79\%) as tonight (76–77\%); spare cash goes from 100\% to 80\%. The text flags (\code{hardship\_signal}, \code{dispute\_flag},
+\code{cease\_request\_flag}) go from 50\% to 30\% blank: a blank here means no note on file, and more of tonight's open cases have a note than past
+decisions did. That fill-in is
+why those three are in ``watch'' at 0.16–0.17, not because customers changed. The four dots stuck at 100\% on both sides
+(\code{promise\_intent}, \code{promised\_date}, \code{promised\_amount}, \code{third\_party\_present\_flag}) are the silent
+problem. Their PSI is 0 because there's nothing to compare. \code{promise\_intent} is a model input that has never had a value.
+
+\section{Every feature}
+
+\begin{table}[H]\footnotesize\centering
+\begin{tabular}{@{}lrlrrc@{}}
+\toprule
+\textbf{Feature} & \textbf{PSI} & \textbf{Status} & \textbf{Blank, training} & \textbf{Blank, tonight} & \textbf{Model input} \\
+\midrule
+\code{cohort\_kept\_rate} & 5.46 & \textcolor{kept}{drift} & 0\% & 0\% & yes \\
+\code{contacts\_last\_7d} & 4.45 & \textcolor{kept}{drift} & 0\% & 0\% &  \\
+\code{cohort\_recovery\_rate} & 4.00 & \textcolor{kept}{drift} & 0\% & 0\% & yes \\
+\code{estimated\_monthly\_spare\_cash} & 1.53 & \textcolor{kept}{drift} & 100\% & 80\% &  \\
+\code{days\_to\_next\_payroll} & 0.90 & \textcolor{kept}{drift} & 76\% & 76\% & yes \\
+\code{max\_dpd} & 0.53 & \textcolor{kept}{drift} & 11\% & 7\% & yes \\
+\code{days\_in\_bucket} & 0.47 & \textcolor{kept}{drift} & 40\% & 12\% & yes \\
+\code{balance\_at\_risk} & 0.39 & \textcolor{kept}{drift} & 0\% & 0\% &  \\
+\code{dispute\_flag} & 0.16 & \textcolor{korange}{watch} & 50\% & 30\% &  \\
+\code{cease\_request\_flag} & 0.16 & \textcolor{korange}{watch} & 50\% & 30\% &  \\
+\code{card\_utilisation\_trend} & 0.16 & \textcolor{korange}{watch} & 44\% & 37\% & yes \\
+\code{hardship\_signal} & 0.16 & \textcolor{korange}{watch} & 50\% & 31\% &  \\
+\code{cash\_flow\_trend} & 0.11 & \textcolor{korange}{watch} & 57\% & 53\% & yes \\
+\code{kept\_promise\_ratio} & 0.07 & stable & 67\% & 55\% & yes \\
+\code{times\_30plus\_dpd\_12m} & 0.06 & stable & 11\% & 7\% & yes \\
+\code{answer\_rate\_after\_18h} & 0.05 & stable & 69\% & 60\% & yes \\
+\code{answer\_rate} & 0.04 & stable & 50\% & 42\% & yes \\
+\code{broken\_promises\_90d} & 0.03 & stable & 0\% & 0\% & yes \\
+\code{payment\_link\_usage} & 0.03 & stable & 32\% & 25\% & yes \\
+\code{payroll\_delay\_days} & 0.02 & stable & 77\% & 76\% & yes \\
+\code{pay\_change\_vs\_3m\_avg} & 0.01 & stable & 79\% & 77\% & yes \\
+\code{pay\_frequency} & 0.00 & stable & 76\% & 76\% & yes \\
+\code{third\_party\_present\_flag} & 0.00 & \textcolor{muted}{empty} & 100\% & 100\% &  \\
+\code{promise\_intent} & 0.00 & \textcolor{muted}{empty} & 100\% & 100\% & yes \\
+\code{promised\_date} & 0.00 & \textcolor{muted}{empty} & 100\% & 100\% &  \\
+\code{promised\_amount} & 0.00 & \textcolor{muted}{empty} & 100\% & 100\% &  \\
+\bottomrule
+\end{tabular}
+\caption{All 26 registered features. ``Empty'' rows have nothing to compare, so a PSI of 0 there means nothing.}
+\end{table}
+
+\section{What we do with this}
+
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{Payroll in training: done.} Delay and pay change come from the dated salary feed; the retrain didn't beat the
+champion, so it wasn't promoted. Spare cash needs dated spend: keep a copy of the deposit snapshot each night, then add it.
+\item \textbf{Teach the check about cohorts.} Compare cohort rates to the last training value per cohort, with a tolerance
+of a few points, instead of using decile PSI. Today's check cries wolf on them every night.
+\item \textbf{Fill or drop the empty inputs.} The SetFit backfill only predicts hardship, so the promise fields can only come
+from the LLM extraction, and 0 of the 67,039 rows in \code{features.text\_features} carry one. \code{promise\_intent} leaves the model's inputs at the next promoted
+retrain (the live champion was trained with it, blank). A feature that's always blank is just noise in the registry.
+\item \textbf{Keep the nightly gate.} \code{kept drift} runs after \code{kept features}. A drifted \emph{model input} that
+none of the reasons above explains holds the new scores and pages the owner.
+\end{enumerate}
+
+\insight{Not a fairness check}{Drift asks whether the population moved; the fairness report asks whether groups are treated
+differently. Different questions with different reports, and both run nightly.}
+
+\reproduce{\path{scripts/drift_report.py} compares \code{features\_train.case\_features} with
+\path{data/exports/features/case_features.parquet} and caches the result in \path{data/exports/reports/drift_data.json}; the
+per-cohort table is a one-off query on the same tables.}{\code{uv run python scripts/drift\_report.py} (with \code{kept serve}
+stopped), then \code{uv run python scripts/reportlib.py drift\_report}}
+
+\end{document}
